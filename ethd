@@ -22,6 +22,7 @@ __compose_minor=""
 __old_compose=0
 __distro=""
 __os_major_version=""
+__os_minor_version=""
 __eol_os=0  # Set by __nag_os_version, read by its callers
 __non_interactive=0
 __debug=0  # Set by update from --debug or --trace, read by __env_migrate
@@ -283,6 +284,9 @@ __get_compose_project_name() {
 # filter is an exact match, unlike "-f name=", which is an unanchored regex.
 __project_volumes() {
   local name
+  local compose_label
+  local ethd_label
+  local suffix
 
   __volumes=()
   __get_compose_project_name
@@ -290,11 +294,26 @@ __project_volumes() {
     return 0
   fi
 
-  while IFS= read -r name; do
-    if [[ -n "${name}" ]]; then
-      __volumes+=("${name}")
+  while IFS=$'\t' read -r name compose_label ethd_label; do
+    if [[ -z "${name}" ]]; then
+      continue
     fi
-  done < <(__dodocker volume ls -q -f "label=com.docker.compose.project=${__compose_project}")
+    if [[ -n "${compose_label}" ]]; then
+      if [[ "${compose_label}" = "${__compose_project}" ]]; then
+        __volumes+=("${name}")
+      fi
+    elif [[ -n "${ethd_label}" ]]; then
+      if [[ "${ethd_label}" = "${__compose_project}" ]]; then
+        __volumes+=("${name}")
+      fi
+    elif [[ "${name}" == "${__compose_project}_"* ]]; then
+      suffix="${name#"${__compose_project}_"}"
+      if [[ "${suffix}" != *_* ]]; then
+        __volumes+=("${name}")
+      fi
+    fi
+  done < <(__dodocker volume ls --format \
+    '{{.Name}}'$'\t''{{.Label "com.docker.compose.project"}}'$'\t''{{.Label "io.ethdocker.project"}}')
   return 0
 }
 
@@ -548,8 +567,10 @@ __determine_distro() {
     fi
     if [[ -n "$(command -v lsb_release 2>/dev/null)" ]]; then
       __os_major_version=$(lsb_release -r | cut -d: -f2 | sed s/'^\t'// | cut -d. -f1)
+      __os_minor_version=$(lsb_release -r | cut -d: -f2 | sed s/'^\t'// | cut -d. -f2)
     else
       __os_major_version=24  # Without sudo and lsb_release let's just skip the check
+      __os_minor_version=04
     fi
   elif [[ "${__distro}" =~ "debian" ]]; then
     if [[ "${__cannot_sudo}" -eq 0 ]]; then
@@ -560,8 +581,10 @@ __determine_distro() {
     fi
     if [[ -n "$(command -v lsb_release 2>/dev/null)" && $(lsb_release -r | cut -f2 2>/dev/null) =~ ^[0-9]+$ ]]; then
       __os_major_version=$(lsb_release -r | cut -f2)
+      __os_minor_version=0
     else
       __os_major_version=12  # Without sudo and lsb_release let's just skip the check
+      __os_minor_version=0
     fi
   fi
 }
@@ -682,8 +705,18 @@ __check_compose_version() {
       done
     fi
   elif [[ "${__distro}" =~ debian ]]; then
-    echo "Debian's docker.io does not ship with Compose V2. Please replace docker.io with docker-ce"
-    echo "See https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce"
+    if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
+      if [[ "${__os_major_version}" -lt 13 ]]; then
+        echo "Debian ${__os_major_version}'s docker.io does not ship with Compose V2. Please replace docker.io with docker-ce"
+        echo "See https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce"
+      else
+        echo "Debian ${__os_major_version} ships with Compose V2."
+        echo "This is very unexpected, and ${__project_name} is not sure what to recommend."
+      fi
+    else
+      echo "You appear to be using Docker CE, which ships with Compose V2."
+      echo "This is very unexpected, and ${__project_name} is not sure what to recommend."
+    fi
   else
     echo "${__project_name} does not know how to update Docker Compose on ${__distro}"
   fi
@@ -744,6 +777,7 @@ __check_for_snap() {
 
 __install_docker() {
   local repo
+  local user
 
   if [[ "${__distro}" = "ubuntu" ]]; then
     repo=ubuntu
@@ -785,10 +819,11 @@ EOF
     echo "Docker is already installed"
   fi
 
-  if ! id -nG "${__owner}" | grep -qw docker; then
+  user="${SUDO_USER:-$(id -nu)}"
+  if ! id -nG "${user}" | grep -qw docker; then
     echo "Making your user part of the docker group"
-    ${__auto_sudo} usermod -aG docker "${__owner}"
-    echo "Please run newgrp docker or log out and back in"
+    ${__auto_sudo} usermod -aG docker "${user}"
+    echo "Please log out and back in or run \"sudo su - $(id -un)\""
   else
     echo "Your user is already part of the docker group"
   fi
@@ -1317,7 +1352,7 @@ __update_help() {
   echo "Updates ${__project_name} itself, as required the contents of \".env\", and the clients."
   echo
   echo "A combination of \"git pull\" for ${__project_name}, some bash scripting to bring new variables from \"default.env\","
-  echo "and \"docker compose pull\" as well as \"docker compose build\" for the clients."
+  echo "and \"${__compose_exe} pull\" as well as \"${__compose_exe} build\" for the clients."
   echo
   echo "\"--refresh-targets\" sets Docker tags, source targets, and repos of clients back to the defaults in \"default.env\"."
   echo "\"--non-interactive\" does not ask questions and assumes Yes for database resyncs and migrations."
@@ -1421,9 +1456,38 @@ if [[ "${__old_docker}" -eq 1 ]]; then
   echo
   echo "Docker version ${__docker_version} detected. This version is no longer supported."
   echo "Please update to a current version. Supported versions can be seen at https://endoflife.date/docker-engine."
-  echo
-  echo "This should be as simple as \"sudo apt update && sudo apt dist-upgrade\" on Debian/Ubuntu"
-  echo "or updating Docker Desktop on macOS and Windows."
+  if [[ "${__distro}" = *"debian"* ]]; then
+    echo
+    if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
+      if [[ "${__os_major_version}" -lt 13 ]]; then
+        echo "Debian ${__os_major_version}'s docker.io is old. Please replace docker.io with docker-ce"
+        echo "See https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce"
+        echo "Alternatively, upgrade to Debian 13 or later."
+      else
+        echo "Debian ${__os_major_version} ships with a newer docker.io."
+        echo "This is very unexpected, and ${__project_name} is not sure what to recommend."
+      fi
+    else
+      echo "This should be as simple as \"sudo apt update && sudo apt dist-upgrade\""
+    fi
+  elif [[ "${__distro}" = "ubuntu" ]]; then
+    echo
+    if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
+      if [[ "${__os_major_version}" -lt 25 ]]; then
+        echo "Ubuntu ${__os_major_version}.${__os_minor_version}'s docker.io is old. Please replace docker.io with docker-ce"
+        echo "See https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce"
+        echo "Alternatively, upgrade to Ubuntu 26.04 or later."
+      else
+        echo "Ubuntu ${__os_major_version}.${__os_minor_version} ships with a newer docker.io."
+        echo "This is very unexpected, and ${__project_name} is not sure what to recommend."
+      fi
+    else
+      echo "This should be as simple as \"sudo apt update && sudo apt dist-upgrade\""
+    fi
+  else
+    echo
+    echo "On macOS and Windows, update Docker Desktop."
+  fi
   exit 0
 fi
 
